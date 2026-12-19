@@ -1,0 +1,519 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "RelayLM",
+    "summary": "Local-first FastAPI LLM agent gateway with cloud escalation and two-layer async memory.",
+    "description": "Routes coding and agent traffic to local Ollama models first, escalates to an OpenAI-compatible cloud API on demand or failure, caches web search results with TTLs in typed JSON files, and persists histories via Azure Blob Storage with local fallback.",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8000",
+      "description": "Local on-demand RelayLM gateway"
+    }
+  ],
+  "tags": [
+    {
+      "name": "health",
+      "description": "Liveness and readiness probes for Ollama, cloud fallback, and storage layers."
+    },
+    {
+      "name": "openai-compat",
+      "description": "OpenAI-compatible /v1 endpoints for Continue in VS Code and existing SDKs."
+    },
+    {
+      "name": "relaylm-agent",
+      "description": "Model discovery, chat routing, and failover-enabled tool execution."
+    },
+    {
+      "name": "relaylm-memory",
+      "description": "Session histories, TTL-scoped typed knowledge files, and two-layer manifest registry."
+    }
+  ],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": ["health"],
+        "summary": "Liveness check",
+        "operationId": "health-healthz",
+        "responses": {
+          "200": {
+            "description": "Gateway process is alive",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HealthResponse" },
+                "example": { "service": "RelayLM", "status": "ok" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": ["health"],
+        "summary": "Readiness check",
+        "operationId": "health-readyz",
+        "responses": {
+          "200": {
+            "description": "Dependency readiness summary",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReadyResponse" },
+                "example": {
+                  "service": "RelayLM",
+                  "ollama_reachable": true,
+                  "azure_ready": false,
+                  "cloud_configured": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "tags": ["openai-compat"],
+        "summary": "List OpenAI-compatible models",
+        "operationId": "openai-compat-list_models",
+        "security": [{ "BearerAuth": [] }, {}],
+        "responses": {
+          "200": {
+            "description": "Model list",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OpenAIModelList" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "tags": ["openai-compat"],
+        "summary": "Create chat completion (Continue / OpenAI SDK)",
+        "operationId": "openai-compat-chat_completions",
+        "security": [{ "BearerAuth": [] }, {}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/OpenAIChatRequest" },
+              "example": {
+                "model": "auto-router",
+                "session_id": "continue-vscode",
+                "stream": false,
+                "temperature": 0.2,
+                "messages": [
+                  { "role": "user", "content": "Check latest FastAPI lifespan docs and summarize." }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Chat completion JSON or SSE stream (text/event-stream)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OpenAIChatResponse" }
+              },
+              "text/event-stream": {
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/HTTPValidationError" } }
+            }
+          },
+          "502": {
+            "description": "Upstream Ollama or cloud escalation failure",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/models": {
+      "get": {
+        "tags": ["relaylm-agent"],
+        "summary": "List installed Ollama, router, and cloud models",
+        "operationId": "relaylm-agent-list_models",
+        "security": [{ "BearerAuth": [] }, {}],
+        "responses": {
+          "200": {
+            "description": "Available models",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AgentModelsResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/chat": {
+      "post": {
+        "tags": ["relaylm-agent"],
+        "summary": "Run routed agent chat with metadata",
+        "operationId": "relaylm-agent-chat",
+        "security": [{ "BearerAuth": [] }, {}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/AgentChatRequest" },
+              "example": {
+                "session_id": "web-app-42",
+                "model": "auto-router",
+                "temperature": 0.2,
+                "messages": [{ "role": "user", "content": "Review this SQL migration." }]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Routed response",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AgentChatResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/HTTPValidationError" } }
+            }
+          },
+          "502": {
+            "description": "Upstream failure",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tools/search": {
+      "post": {
+        "tags": ["relaylm-agent"],
+        "summary": "Run cache-first Tavily search with multi-key failover",
+        "operationId": "relaylm-agent-search_tool",
+        "security": [{ "BearerAuth": [] }, {}],
+        "parameters": [
+          { "name": "query", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "data_type", "in": "query", "schema": { "type": "string", "default": "docs_search" } },
+          { "name": "ttl_sec", "in": "query", "schema": { "type": "integer", "default": 86400 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Serialized tool output JSON string",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": { "result": { "type": "string" } },
+                  "required": ["result"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{session_id}": {
+      "get": {
+        "tags": ["relaylm-memory"],
+        "summary": "Fetch stored chat session history",
+        "operationId": "relaylm-memory-get_session",
+        "security": [{ "BearerAuth": [] }, {}],
+        "parameters": [
+          { "name": "session_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full session JSON",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SessionHistoryFile" } }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/knowledge/{data_type}": {
+      "get": {
+        "tags": ["relaylm-memory"],
+        "summary": "Get valid (non-expired) typed knowledge items",
+        "operationId": "relaylm-memory-get_knowledge",
+        "security": [{ "BearerAuth": [] }, {}],
+        "parameters": [
+          { "name": "data_type", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "key", "in": "query", "schema": { "type": ["string", "null"], "default": null } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Valid items keyed by cache hash/key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data_type": { "type": "string" },
+                    "items": { "type": "object", "additionalProperties": true }
+                  },
+                  "required": ["data_type", "items"]
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["relaylm-memory"],
+        "summary": "Enqueue typed knowledge item for async persistence",
+        "operationId": "relaylm-memory-upsert_knowledge",
+        "security": [{ "BearerAuth": [] }, {}],
+        "parameters": [
+          { "name": "data_type", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/KnowledgeUpsertRequest" } }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Queued for background Azure/local write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queued": { "type": "boolean" },
+                    "data_type": { "type": "string" },
+                    "key": { "type": "string" }
+                  },
+                  "required": ["queued", "data_type", "key"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/registry": {
+      "get": {
+        "tags": ["relaylm-memory"],
+        "summary": "Inspect two-layer storage manifest",
+        "operationId": "relaylm-memory-registry",
+        "security": [{ "BearerAuth": [] }, {}],
+        "responses": {
+          "200": {
+            "description": "Manifest snapshot showing azure vs local placement",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "azure_configured": { "type": "boolean" },
+                    "azure_ready": { "type": "boolean" },
+                    "storage_root": { "type": "string" },
+                    "entries": { "type": "object", "additionalProperties": true }
+                  },
+                  "required": ["azure_configured", "azure_ready", "storage_root", "entries"]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Optional RELAYLM_API_KEY token when exposed to external apps or backends."
+      }
+    },
+    "schemas": {
+      "HealthResponse": {
+        "type": "object",
+        "properties": {
+          "service": { "type": "string" },
+          "status": { "type": "string" }
+        },
+        "required": ["service", "status"]
+      },
+      "ReadyResponse": {
+        "type": "object",
+        "properties": {
+          "service": { "type": "string" },
+          "ollama_reachable": { "type": "boolean" },
+          "azure_ready": { "type": "boolean" },
+          "cloud_configured": { "type": "boolean" }
+        },
+        "required": ["service", "ollama_reachable", "azure_ready", "cloud_configured"]
+      },
+      "OpenAIModelList": {
+        "type": "object",
+        "properties": {
+          "object": { "type": "string", "const": "list" },
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "object": { "type": "string", "const": "model" },
+                "created": { "type": "integer" },
+                "owned_by": { "type": "string" }
+              },
+              "required": ["id", "object", "created", "owned_by"]
+            }
+          }
+        },
+        "required": ["object", "data"]
+      },
+      "OpenAIChatRequest": {
+        "type": "object",
+        "properties": {
+          "model": { "type": ["string", "null"], "default": "auto-router" },
+          "messages": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "stream": { "type": "boolean", "default": false },
+          "temperature": { "type": "number", "default": 0.2 },
+          "max_tokens": { "type": ["integer", "null"], "default": null },
+          "session_id": { "type": ["string", "null"], "default": null }
+        },
+        "required": ["messages"]
+      },
+      "OpenAIChatResponse": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string", "const": "chat.completion" },
+          "created": { "type": "integer" },
+          "model": { "type": "string" },
+          "choices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": { "type": "integer" },
+                "message": {
+                  "type": "object",
+                  "properties": {
+                    "role": { "type": "string" },
+                    "content": { "type": "string" }
+                  },
+                  "required": ["role", "content"]
+                },
+                "finish_reason": { "type": "string" }
+              },
+              "required": ["index", "message", "finish_reason"]
+            }
+          }
+        },
+        "required": ["id", "object", "created", "model", "choices"]
+      },
+      "AgentModelsResponse": {
+        "type": "object",
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "provider": { "type": "string" },
+                "owned_by": { "type": "string" }
+              },
+              "required": ["id", "provider", "owned_by"]
+            }
+          }
+        },
+        "required": ["models"]
+      },
+      "AgentChatRequest": {
+        "type": "object",
+        "properties": {
+          "session_id": { "type": "string", "default": "default-session" },
+          "model": { "type": ["string", "null"], "default": "auto-router" },
+          "messages": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "temperature": { "type": "number", "default": 0.2 }
+        },
+        "required": ["messages"]
+      },
+      "AgentChatResponse": {
+        "type": "object",
+        "properties": {
+          "session_id": { "type": "string" },
+          "model_used": { "type": "string" },
+          "escalated_to_cloud": { "type": "boolean" },
+          "reply": { "type": "string" }
+        },
+        "required": ["session_id", "model_used", "escalated_to_cloud", "reply"]
+      },
+      "KnowledgeUpsertRequest": {
+        "type": "object",
+        "properties": {
+          "key": { "type": "string" },
+          "value": {},
+          "source": { "type": "string", "default": "manual" },
+          "ttl_sec": { "type": ["integer", "null"], "default": null },
+          "metadata": { "type": "object", "additionalProperties": true }
+        },
+        "required": ["key", "value"]
+      },
+      "SessionHistoryFile": {
+        "type": "object",
+        "properties": {
+          "session_id": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" },
+          "turns": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "cached_facts": { "type": "object", "additionalProperties": true }
+        },
+        "required": ["session_id", "created_at", "updated_at", "turns", "cached_facts"]
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": { "detail": { "type": "string" } },
+        "required": ["detail"]
+      },
+      "HTTPValidationError": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "loc": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer" }] } },
+                "msg": { "type": "string" },
+                "type": { "type": "string" }
+              },
+              "required": ["loc", "msg", "type"]
+            }
+          }
+        }
+      }
+    }
+  }
+}

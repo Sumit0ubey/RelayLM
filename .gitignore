@@ -1,0 +1,50 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# RelayLM runtime storage (keep folder layout, ignore live data & manifest)
+storage/chats/*.json
+storage/general_data/*.json
+storage/registry/*.json
+storage/**/*.tmp
+!storage/chats/.gitkeep
+!storage/general_data/.gitkeep
+!storage/registry/.gitkeep
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+
+# IDE / Editors
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Testing & linting caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
