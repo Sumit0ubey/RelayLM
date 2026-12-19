@@ -9,6 +9,8 @@ class OpenAIChatRequest(BaseModel):
     temperature: float = 0.2
     max_tokens: Optional[int] = None
     session_id: Optional[str] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
 
 
 class AgentChatRequest(BaseModel):
