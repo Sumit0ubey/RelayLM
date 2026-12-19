@@ -1,12 +1,18 @@
 import json
-from typing import Any, Dict, List, Optional, Tuple
+import logging
+from typing import Any, Dict, List, Optional, Set, Tuple
 import httpx
 from openai import AsyncOpenAI
 
 from relaylm.config import settings
 from relaylm.schemas.memory import ChatTurnRecord
 from relaylm.services.async_queue import persistence_queue
+from relaylm.services.helpers import _extract_inline_tool_call
 from relaylm.services.tools import TOOL_DEFINITIONS, execute_tool
+
+logger = logging.getLogger("relaylm.router")
+
+SERVER_TOOLS = {"web_search", "get_knowledge", "list_registry"}
 
 
 class LLMRouter:
@@ -17,8 +23,9 @@ class LLMRouter:
             timeout=settings.ollama_timeout_sec,
         )
         self.cloud_client = AsyncOpenAI(
-            base_url=settings.cloud_base_url, 
-            api_key=settings.cloud_api_key, timeout=90.0
+            base_url=settings.cloud_base_url,
+            api_key=settings.cloud_api_key,
+            timeout=90.0
         ) if settings.cloud_enabled and settings.cloud_api_key else None
 
     async def list_models(self) -> List[Dict[str, Any]]:
@@ -37,8 +44,8 @@ class LLMRouter:
                         "provider": "ollama",
                         "owned_by": "local",
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Ollama /api/tags lookup skipped: %s", exc)
 
         if self.cloud_client:
             models.append({
@@ -61,7 +68,7 @@ class LLMRouter:
                 merged[name] = tool
         return list(merged.values())
 
-    async def run_chat(self, session_id: str, messages: List[Dict[str, Any]], requested_model: Optional[str] = None, temperature: float = 0.2, tools: Optional[List[Dict[str, Any]]] = None, tool_choice: Optional[Any] = None) -> Tuple[str, str, Dict[str, Any]]:
+    async def run_chat(self, session_id: str, messages: List[Dict[str, Any]], requested_model: Optional[str] = None, temperature: float = 0.2, tools: Optional[List[Dict[str, Any]]] = None, tool_choice: Optional[Any] = None,) -> Tuple[str, str, Dict[str, Any]]:
         working_messages = list(messages)
         tool_calls_log: List[Dict[str, Any]] = []
         tool_outputs_log: List[Dict[str, Any]] = []
@@ -72,9 +79,14 @@ class LLMRouter:
         use_cloud_directly = bool(self.cloud_client and requested_model == settings.cloud_model)
         effective_tools = self._merge_tools(tools)
         effective_choice = tool_choice if tool_choice is not None else "auto"
+        valid_tool_names: Set[str] = {
+            (t.get("function") or {}).get("name")
+            for t in effective_tools
+            if (t.get("function") or {}).get("name")
+        }
 
         if not use_cloud_directly:
-            for _ in range(settings.max_tool_rounds):
+            for round_idx in range(settings.max_tool_rounds):
                 try:
                     resp = await self.local_client.chat.completions.create(
                         model=target_model,
@@ -84,7 +96,25 @@ class LLMRouter:
                         temperature=temperature,
                     )
                     msg = resp.choices[0].message
-                    if not msg.tool_calls:
+                    raw_tool_calls: List[Dict[str, Any]] = []
+
+                    if msg.tool_calls:
+                        for tc in msg.tool_calls:
+                            raw_tool_calls.append({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.function.name,
+                                    "arguments": tc.function.arguments or "{}",
+                                },
+                            })
+                    else:
+                        inline_tc = _extract_inline_tool_call(msg.content or "", valid_tool_names)
+                        if inline_tc:
+                            logger.info("Promoted inline JSON tool call '%s' from %s content", inline_tc["function"]["name"], target_model)
+                            raw_tool_calls.append(inline_tc)
+
+                    if not raw_tool_calls:
                         content = msg.content or ""
                         persistence_queue.enqueue_chat_turn(
                             session_id,
@@ -99,23 +129,12 @@ class LLMRouter:
                         )
                         return content, f"ollama:{target_model}", {"escalated": False, "tool_calls": []}
 
-                    serialized_calls: List[Dict[str, Any]] = []
                     client_passthrough_calls: List[Dict[str, Any]] = []
-                    server_tool_calls = 0
+                    executed_server_tool = False
 
-                    for tc in msg.tool_calls:
-                        fn_name = tc.function.name
-                        raw_args = tc.function.arguments or "{}"
-                        call_entry = {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": fn_name,
-                                "arguments": raw_args,
-                            },
-                        }
-                        serialized_calls.append(call_entry)
-
+                    for call_entry in raw_tool_calls:
+                        fn_name = call_entry["function"]["name"]
+                        raw_args = call_entry["function"]["arguments"] or "{}"
                         try:
                             args = json.loads(raw_args)
                         except json.JSONDecodeError:
@@ -127,34 +146,38 @@ class LLMRouter:
                             escalated = True
                             break
 
-                        if fn_name in {"web_search", "get_knowledge", "list_registry"}:
-                            server_tool_calls += 1
+                        if fn_name in SERVER_TOOLS:
+                            executed_server_tool = True
                             out = await execute_tool(fn_name, args)
-                            tool_outputs_log.append({"tool_call_id": tc.id, "output": out})
+                            tool_outputs_log.append({"tool_call_id": call_entry["id"], "output": out})
+                            working_messages.append({
+                                "role": "assistant",
+                                "content": msg.content or "",
+                                "tool_calls": [call_entry],
+                            })
                             working_messages.append({
                                 "role": "tool",
-                                "tool_call_id": tc.id,
+                                "tool_call_id": call_entry["id"],
                                 "content": out,
                             })
                         else:
                             client_passthrough_calls.append(call_entry)
 
-                    if escalated: break
+                    if escalated:
+                        break
 
-                    if client_passthrough_calls and server_tool_calls == 0:
+                    if client_passthrough_calls:
                         return (
                             msg.content or "",
                             f"ollama:{target_model}",
                             {"escalated": False, "tool_calls": client_passthrough_calls},
                         )
 
-                    working_messages.append({
-                        "role": "assistant",
-                        "content": msg.content or "",
-                        "tool_calls": serialized_calls,
-                    })
+                    if not executed_server_tool: break
+
                 except Exception as exc:
                     local_error = str(exc)
+                    logger.warning("Local Ollama round %d failed (model=%s): %s", round_idx + 1, target_model, local_error)
                     escalated = self.cloud_client is not None
                     break
 
@@ -181,7 +204,7 @@ class LLMRouter:
                     "type": "function",
                     "function": {
                         "name": tc.function.name,
-                        "arguments": tc.function.arguments,
+                        "arguments": tc.function.arguments or "{}",
                     },
                 } for tc in (cloud_msg.tool_calls or [])
             ]

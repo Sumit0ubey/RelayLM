@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -84,11 +85,12 @@ def _canonical_digest(payload: Any) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
-def _search_with_key_failover(query: str, max_results: int = 5) -> Dict[str, Any]:
+def _search_with_key_failover_sync(query: str, max_results: int = 5) -> Dict[str, Any]:
     global _current_tavily_idx
 
     keys = settings.tavily_api_keys
-    if not keys: raise RuntimeError("TAVILY_API_KEY is not configured.")
+    if not keys:
+        raise RuntimeError("TAVILY_API_KEY is not configured.")
 
     total = len(keys)
     start_idx = _current_tavily_idx % total
@@ -114,13 +116,17 @@ async def _handle_get_knowledge(args: Dict[str, Any]) -> Dict[str, Any]:
     key = (args.get("key") or "").strip()
     include_expired = bool(args.get("include_expired", False))
 
-    if bucket not in ALLOWED_BUCKETS: return {"error": f"Bucket '{bucket}' is not allowlisted."}
-    if not key: return {"error": "Missing required 'key'."}
+    if bucket not in ALLOWED_BUCKETS:
+        return {"error": f"Bucket '{bucket}' is not allowlisted."}
+    if not key:
+        return {"error": "Missing required 'key'."}
 
-    if hasattr(memory_store, "get_knowledge_entry"): return await memory_store.get_knowledge_entry(bucket=bucket, key=key, include_expired=include_expired)
+    if hasattr(memory_store, "get_knowledge_entry"):
+        return await memory_store.get_knowledge_entry(bucket=bucket, key=key, include_expired=include_expired)
 
     valid = await memory_store.get_valid_knowledge(data_type=bucket, key=key)
-    if key in valid: return {"bucket": bucket, "key": key, "found": True, "expired": False, "item": valid[key]}
+    if key in valid:
+        return {"bucket": bucket, "key": key, "found": True, "expired": False, "item": valid[key]}
     return {"bucket": bucket, "key": key, "found": False, "expired": False}
 
 def _handle_list_registry(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -129,13 +135,16 @@ def _handle_list_registry(args: Dict[str, Any]) -> Dict[str, Any]:
     limit = max(1, min(int(args.get("limit", 50)), 200))
 
     snapshot = memory_store.registry_snapshot()
-    if hasattr(memory_store, "list_registry_entries"): items = memory_store.list_registry_entries(prefix=prefix, backend=backend, limit=limit)
+    if hasattr(memory_store, "list_registry_entries"):
+        items = memory_store.list_registry_entries(prefix=prefix, backend=backend, limit=limit)
     else:
         entries = snapshot.get("entries", {})
         items = []
         for manifest_key, entry in entries.items():
-            if prefix and not manifest_key.startswith(prefix) and not entry.get("logical_key", "").startswith(prefix): continue
-            if backend != "all" and entry.get("backend") != backend: continue
+            if prefix and not manifest_key.startswith(prefix) and not entry.get("logical_key", "").startswith(prefix):
+                continue
+            if backend != "all" and entry.get("backend") != backend:
+                continue
             items.append({
                 "key": manifest_key,
                 "backend": entry.get("backend", "local"),
@@ -143,14 +152,17 @@ def _handle_list_registry(args: Dict[str, Any]) -> Dict[str, Any]:
                 "updated_at": entry.get("updated_at", ""),
                 "synced_to_azure": bool(entry.get("synced_to_azure", False)),
             })
-            if len(items) >= limit: break
+            if len(items) >= limit:
+                break
 
     return {"azure_ready": bool(snapshot.get("azure_ready", False)), "items": items}
 
 async def execute_tool(name: str, args: Dict[str, Any]) -> str:
-    if name == "get_knowledge": return json.dumps(await _handle_get_knowledge(args))
+    if name == "get_knowledge":
+        return json.dumps(await _handle_get_knowledge(args))
 
-    if name == "list_registry": return json.dumps(_handle_list_registry(args))
+    if name == "list_registry":
+        return json.dumps(_handle_list_registry(args))
 
     if name == "escalate_to_cloud":
         reason = (args.get("reason") or "Local model escalation requested.").strip()
@@ -162,10 +174,12 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> str:
             "message": "Cloud escalation is disabled or handled at the router layer; continue with local context.",
         })
 
-    if name != "web_search": return json.dumps({"error": f"Unknown tool: {name}"})
+    if name != "web_search":
+        return json.dumps({"error": f"Unknown tool: {name}"})
 
     query = (args.get("query") or "").strip()
-    if not query: return json.dumps({"cache_hit": False, "error": "Missing required 'query'."})
+    if not query:
+        return json.dumps({"cache_hit": False, "error": "Missing required 'query'."})
 
     requested_bucket = (args.get("data_type") or "general_data").strip()
     bucket = requested_bucket if requested_bucket in ALLOWED_BUCKETS else "general_data"
@@ -184,12 +198,16 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> str:
             })
     else:
         cached = await memory_store.get_valid_knowledge(data_type=bucket, key=key)
-        if key in cached: return json.dumps({"cache_hit": True, "bucket": bucket, "key": key, "data": cached[key]["value"]})
+        if key in cached:
+            return json.dumps({"cache_hit": True, "bucket": bucket, "key": key, "data": cached[key]["value"]})
 
-    if not settings.tavily_api_keys: return json.dumps({"cache_hit": False, "error": "TAVILY_API_KEY not configured"})
+    if not settings.tavily_api_keys:
+        return json.dumps({"cache_hit": False, "error": "TAVILY_API_KEY not configured"})
 
-    try: resp = _search_with_key_failover(query=query, max_results=5)
-    except Exception as exc: return json.dumps({"cache_hit": False, "error": str(exc)})
+    try:
+        resp = await asyncio.to_thread(_search_with_key_failover_sync, query=query, max_results=5)
+    except Exception as exc:
+        return json.dumps({"cache_hit": False, "error": str(exc)})
 
     summary = [{
             "title": r.get("title"),
@@ -201,7 +219,8 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> str:
     payload = {"query": query, "results": summary}
     digest = _canonical_digest(payload)
 
-    if summary: persistence_queue.enqueue_knowledge(data_type=bucket, key=key, value=payload, source="tavily", ttl_sec=ttl_sec)
+    if summary:
+        persistence_queue.enqueue_knowledge(data_type=bucket, key=key, value=payload, source="tavily", ttl_sec=ttl_sec)
 
     return json.dumps({
         "cache_hit": False,
