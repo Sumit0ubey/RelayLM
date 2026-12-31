@@ -1,0 +1,30 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Python virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime state & deployment files (mounted these via volumes instead)
+storage/
+storage_data/
+*.log
+docker-compose.yml
+nginx.conf
+
+# Git, CI, editor & OS files
+.git/
+.github/
+.continue/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
